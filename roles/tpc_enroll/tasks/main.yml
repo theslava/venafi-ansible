@@ -1,0 +1,121 @@
+---
+# Authentication is handled by the shared venafi.tpc.tpc_auth role, pulled in
+# automatically as a meta dependency (see meta/main.yml). It stores the Bearer
+# token in tpc_access_token, which the tasks below use.
+
+# --- Pre-check: does the certificate already exist? ---
+- name: Look up existing certificate GUID by DN
+  ansible.builtin.uri:
+    url: "https://{{ tpc_host }}:{{ tpc_port }}/vedsdk/Config/DnToGuid"
+    method: POST
+    body:
+      ObjectDN: "{{ tpc_cert_dn }}"
+    body_format: json
+    headers:
+      Authorization: "Bearer {{ tpc_access_token }}"
+    status_code: [200, 404]
+    validate_certs: "{{ tpc_validate_certs }}"
+    ca_bundle: "{{ tpc_ca_cert | default('') or omit }}"
+    timeout: "{{ tpc_timeout }}"
+  register: dn_resp
+  changed_when: false
+  when: (tpc_cert_dn | default('') | length) > 0
+
+- name: Decide whether the certificate already exists
+  ansible.builtin.set_fact:
+    tpc_enroll_existing: >-
+      {{ (dn_resp.status | default(0) == 200)
+         and ((dn_resp.json | default({})).get('GUID', None) is not none)
+         and ((dn_resp.json | default({})).get('Error', None) is none) }}
+  when: (tpc_cert_dn | default('') | length) > 0
+
+- name: Compute logical changed flag for this run
+  ansible.builtin.set_fact:
+    tpc_enroll_changed: "{{ not ((tpc_enroll_existing | default(false)) | bool) }}"
+
+# --- Request: enroll a new certificate ---
+- name: Build the enroll request body
+  ansible.builtin.set_fact:
+    tpc_request_body: >-
+      {{ dict([('PKCS10', lookup('file', tpc_csr_file)),
+                ('PolicyDN', tpc_policy_dn)]
+               + ([('CADN', tpc_ca_dn)]
+                  if (tpc_ca_dn | default('') | length) > 0 else [])
+               + ([('WorkToDoTimeout', tpc_work_to_do_timeout | int)]
+                  if (tpc_work_to_do_timeout | default(0) | int) > 0 else [])) }}
+  when: not ((tpc_enroll_existing | default(false)) | bool)
+
+- name: Request certificate enrollment
+  ansible.builtin.uri:
+    url: "https://{{ tpc_host }}:{{ tpc_port }}/vedsdk/Certificates/Request"
+    method: POST
+    body: "{{ tpc_request_body }}"
+    body_format: json
+    headers:
+      Authorization: "Bearer {{ tpc_access_token }}"
+    status_code: [200, 202]
+    validate_certs: "{{ tpc_validate_certs }}"
+    ca_bundle: "{{ tpc_ca_cert | default('') or omit }}"
+    timeout: "{{ tpc_timeout }}"
+  register: enroll_resp
+  changed_when: true
+  when: not ((tpc_enroll_existing | default(false)) | bool)
+
+- name: Assert enrollment Guid returned
+  ansible.builtin.assert:
+    that:
+      - enroll_resp.json.Guid is defined
+    fail_msg: >-
+      TPC enrollment request returned no Guid (HTTP {{ enroll_resp.status }}):
+      {{ enroll_resp.json | default({}) | to_json }}
+  when: not ((tpc_enroll_existing | default(false)) | bool)
+
+- name: Record enrollment GUID, DN, and whether polling is needed
+  ansible.builtin.set_fact:
+    tpc_enroll_guid: "{{ enroll_resp.json.Guid }}"
+    tpc_enroll_dn: "{{ (enroll_resp.json | default({})).get('CertificateDN', tpc_cert_dn | default('')) }}"
+    tpc_needs_poll: >-
+      {{ (enroll_resp.status == 202)
+         or ((enroll_resp.status == 200)
+             and ('CertificateData' not in (enroll_resp.json | default({})))) }}
+  when: not ((tpc_enroll_existing | default(false)) | bool)
+
+# --- Poll: single uri task with until/retries/delay (corrected idiom) ---
+- name: Poll certificate status until issuance completes
+  ansible.builtin.uri:
+    url: "https://{{ tpc_host }}:{{ tpc_port }}/vedsdk/Certificates/{{ tpc_enroll_guid }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ tpc_access_token }}"
+    status_code: [200]
+    validate_certs: "{{ tpc_validate_certs }}"
+    ca_bundle: "{{ tpc_ca_cert | default('') or omit }}"
+    timeout: "{{ tpc_timeout }}"
+  register: poll_final
+  changed_when: false
+  until: >-
+    (poll_final.json.ProcessingDetails is not defined)
+    and (poll_final.json.CertificateDetails is defined)
+    and (poll_final.json.CertificateDetails.Serial is defined)
+  retries: "{{ (tpc_enroll_poll_timeout | int) // (tpc_enroll_poll_interval | int) + 1 }}"
+  delay: "{{ tpc_enroll_poll_interval }}"
+  when: (tpc_needs_poll | default(false)) | bool
+
+- name: Record the issued serial number
+  ansible.builtin.set_fact:
+    tpc_enroll_serial: "{{ (poll_final.json.CertificateDetails | default({})).get('Serial', None) }}"
+  when: (tpc_needs_poll | default(false)) | bool
+
+# --- Result summary ---
+- name: Build enrollment result summary
+  ansible.builtin.set_fact:
+    tpc_enroll_result:
+      changed: "{{ (tpc_enroll_changed | default(true)) | bool }}"
+      existing: "{{ (tpc_enroll_existing | default(false)) | bool }}"
+      guid: "{{ tpc_enroll_guid | default(None) }}"
+      certificate_dn: "{{ tpc_enroll_dn | default(None) }}"
+      serial: "{{ tpc_enroll_serial | default(None) }}"
+
+- name: Show enrollment result
+  ansible.builtin.debug:
+    var: tpc_enroll_result

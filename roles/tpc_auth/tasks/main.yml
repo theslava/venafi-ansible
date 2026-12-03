@@ -1,0 +1,56 @@
+---
+# Shared TPC OAuth role. Used as a meta dependency (dependencies: in
+# meta/main.yml) of venafi.tpc.tpc_enroll and venafi.tpc.tpc_retrieve, so it
+# runs automatically whenever either role is included — no explicit include
+# needed by the caller.
+#
+# Dedup guard: the token is stored in the play-scoped fact tpc_access_token.
+# If a previous tpc_auth run in the SAME play already obtained one (e.g. you
+# enrolled and then retrieved in one play), the OAuth call is skipped and the
+# existing token is reused. Set tpc_force_reauth: true to override.
+#
+# Note: there is no disk token cache — facts do not survive a play run, so a
+# new play always performs at least one OAuth call.
+
+- name: Report reuse of an in-play TPC access token
+  ansible.builtin.debug:
+    msg: "Reusing TPC access token obtained earlier in this play (skipping OAuth)"
+  when:
+    - (tpc_access_token | default('') | length) > 0
+    - not (tpc_force_reauth | default(false) | bool)
+
+- name: Authenticate to TPC via OAuth
+  when:
+    - (tpc_access_token | default('') | length) == 0
+    - not (tpc_force_reauth | default(false) | bool)
+  block:
+    - name: Obtain OAuth token
+      no_log: true
+      ansible.builtin.uri:
+        url: "https://{{ tpc_host }}:{{ tpc_port }}/vedauth/authorize/oauth"
+        method: POST
+        body:
+          client_id: "{{ tpc_client_id }}"
+          username: "{{ tpc_username }}"
+          password: "{{ tpc_password }}"
+          scope: "{{ tpc_scope }}"
+        body_format: json
+        status_code: [200, 400, 401]
+        validate_certs: "{{ tpc_validate_certs }}"
+        ca_bundle: "{{ tpc_ca_cert | default('') or omit }}"
+        timeout: "{{ tpc_timeout }}"
+      register: auth_resp
+      changed_when: false
+
+    - name: Assert token received
+      ansible.builtin.assert:
+        that:
+          - auth_resp.json.access_token is defined
+        fail_msg: >-
+          TPC auth failed (HTTP {{ auth_resp.status }}):
+          {{ auth_resp.json | to_json }}
+        success_msg: "OAuth token obtained"
+
+    - name: Store token
+      ansible.builtin.set_fact:
+        tpc_access_token: "{{ auth_resp.json.access_token }}"

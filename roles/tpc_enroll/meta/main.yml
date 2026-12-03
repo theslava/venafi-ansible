@@ -1,0 +1,20 @@
+---
+galaxy_info:
+  role_name: tpc_enroll
+  namespace: venafi
+  author: venafi-tpc-ansible
+  description: Enroll a certificate in Venafi TPC from a PKCS10 CSR
+  company: Community
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: EL
+      versions:
+        - "8"
+        - "9"
+  galaxy_tags:
+    - venafi
+    - tpc
+    - certificates
+dependencies:
+  - venafi.tpc.tpc_auth

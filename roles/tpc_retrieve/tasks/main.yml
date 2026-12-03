@@ -1,0 +1,179 @@
+---
+# Authentication is handled by the shared venafi.tpc.tpc_auth role, pulled in
+# automatically as a meta dependency (see meta/main.yml). It stores the Bearer
+# token in tpc_access_token, which the tasks below use.
+
+- name: Ensure destination directory exists
+  ansible.builtin.file:
+    path: "{{ tpc_cert_dest | dirname }}"
+    state: directory
+    mode: "0755"
+
+- name: Check existing certificate file
+  ansible.builtin.stat:
+    path: "{{ tpc_cert_dest }}"
+  register: dest_stat
+  changed_when: false
+
+- name: Retrieve certificate from TPC
+  ansible.builtin.uri:
+    url: "https://{{ tpc_host }}:{{ tpc_port }}/vedsdk/Certificates/Retrieve"
+    method: POST
+    body:
+      CertificateDN: "{{ tpc_cert_dn }}"
+      Format: "{{ tpc_cert_format }}"
+      IncludeChain: "{{ tpc_include_chain }}"
+      RootFirstOrder: "{{ tpc_root_first_order }}"
+    body_format: json
+    headers:
+      Authorization: "Bearer {{ tpc_access_token }}"
+    status_code: [200, 202, 400]
+    return_content: true
+    validate_certs: "{{ tpc_validate_certs }}"
+    ca_bundle: "{{ tpc_ca_cert | default('') or omit }}"
+    timeout: "{{ tpc_timeout }}"
+  register: ret_resp
+  changed_when: false
+
+- name: Fail on retrieve error (400)
+  ansible.builtin.fail:
+    msg: >-
+      {{ 'certificate not found: ' + tpc_cert_dn
+         if 'does not exist' in (ret_resp.json | default({})).get('Error', ret_resp.content | default('')) | default('') | lower
+         else 'TPC retrieve failed (400) for ' + tpc_cert_dn + ': ' + (ret_resp.json | default({})).get('Error', ret_resp.content | default('')) | default('') }}
+  when: ret_resp.status == 400
+
+- name: Fail fast when certificate not ready and polling disabled
+  ansible.builtin.fail:
+    msg: >-
+      certificate not yet available (stage={{ (ret_resp.json | default({})).get('Stage') }}
+      status={{ (ret_resp.json | default({})).get('Status') }})
+      and tpc_retrieve_poll_timeout is 0
+  when:
+    - ret_resp.status == 202
+    - (tpc_retrieve_poll_timeout | int) <= 0
+
+- name: Poll Retrieve until CertificateData appears
+  ansible.builtin.uri:
+    url: "https://{{ tpc_host }}:{{ tpc_port }}/vedsdk/Certificates/Retrieve"
+    method: POST
+    body:
+      CertificateDN: "{{ tpc_cert_dn }}"
+      Format: "{{ tpc_cert_format }}"
+      IncludeChain: "{{ tpc_include_chain }}"
+      RootFirstOrder: "{{ tpc_root_first_order }}"
+    body_format: json
+    headers:
+      Authorization: "Bearer {{ tpc_access_token }}"
+    status_code: [200, 202]
+    return_content: true
+    validate_certs: "{{ tpc_validate_certs }}"
+    ca_bundle: "{{ tpc_ca_cert | default('') or omit }}"
+    timeout: "{{ tpc_timeout }}"
+    until: (ret_final.json | default({})).get('CertificateData') is defined
+    retries: "{{ (tpc_retrieve_poll_timeout | int) // (tpc_retrieve_poll_interval | int) + 1 }}"
+    delay: "{{ tpc_retrieve_poll_interval }}"
+  register: ret_final
+  changed_when: false
+  when:
+    - ret_resp.status == 202
+    - (tpc_retrieve_poll_timeout | int) > 0
+
+- name: Select terminal retrieve payload
+  ansible.builtin.set_fact:
+    tpc_retrieve_payload: >-
+      {{ (ret_final.json | default({}))
+         if (ret_final is defined) and (ret_final.json is defined) and (ret_final.status is defined) and (ret_final.status == 200)
+         else (ret_resp.json | default({})) }}
+
+- name: Extract certificate data
+  ansible.builtin.set_fact:
+    cert_data: "{{ (tpc_retrieve_payload | default({})).get('CertificateData') }}"
+
+- name: Classify format as text or binary
+  ansible.builtin.set_fact:
+    is_text_format: "{{ tpc_cert_format in ['Base64', 'Base64 (PKCS #8)'] }}"
+
+- name: Decode certificate (text formats)
+  ansible.builtin.set_fact:
+    cert_content: "{{ (cert_data | default('')) | b64decode }}"
+  when: is_text_format | bool
+
+- name: Write certificate file (text formats)
+  ansible.builtin.copy:
+    content: "{{ cert_content | default('') }}"
+    dest: "{{ tpc_cert_dest }}"
+    mode: "{{ tpc_cert_mode }}"
+  register: copy_result
+  when: is_text_format | bool
+
+- name: Write base64 temp file (binary formats)
+  ansible.builtin.copy:
+    content: "{{ cert_data | default('') }}"
+    dest: "{{ tpc_cert_dest }}.b64tmp"
+    mode: "0600"
+  register: b64_copy
+  when: not (is_text_format | bool)
+
+- name: Decode base64 to new file (binary formats)
+  ansible.builtin.shell: base64 -d "{{ tpc_cert_dest }}.b64tmp" > "{{ tpc_cert_dest }}.new"
+  when: not (is_text_format | bool)
+  changed_when: false
+
+- name: Stat decoded file (binary formats)
+  ansible.builtin.stat:
+    path: "{{ tpc_cert_dest }}.new"
+  register: new_stat
+  when: not (is_text_format | bool)
+  changed_when: false
+
+- name: Compute binary changed flag
+  ansible.builtin.set_fact:
+    tpc_binary_changed: >-
+      {{ not (dest_stat.stat.exists and new_stat.stat.checksum_sha256 == dest_stat.stat.checksum_sha256) }}
+  when: not (is_text_format | bool)
+
+- name: Move decoded file into place (binary formats)
+  ansible.builtin.shell: |
+    mv "{{ tpc_cert_dest }}.new" "{{ tpc_cert_dest }}" && chmod {{ tpc_cert_mode }} "{{ tpc_cert_dest }}"
+  when:
+    - not (is_text_format | bool)
+    - tpc_binary_changed | bool
+  changed_when: "{{ tpc_binary_changed | bool }}"
+
+- name: Remove decoded file if unchanged (binary formats)
+  ansible.builtin.file:
+    state: absent
+    path: "{{ tpc_cert_dest }}.new"
+  when:
+    - not (is_text_format | bool)
+    - not (tpc_binary_changed | bool)
+
+- name: Remove base64 temp file (binary formats)
+  ansible.builtin.file:
+    state: absent
+    path: "{{ tpc_cert_dest }}.b64tmp"
+  when: not (is_text_format | bool)
+
+- name: Stat final destination file
+  ansible.builtin.stat:
+    path: "{{ tpc_cert_dest }}"
+  register: final_stat
+  changed_when: false
+
+- name: Build retrieve result
+  ansible.builtin.set_fact:
+    tpc_retrieve_result:
+      changed: >-
+        {{ (copy_result.changed | default((tpc_binary_changed | default(false)))) | bool }}
+      dest: "{{ tpc_cert_dest }}"
+      format: "{{ tpc_cert_format }}"
+      # Fingerprint read from the file on disk (works for both text and binary
+      # paths; the in-memory checksum filter is path-based on recent ansible-core
+      # and cannot hash a raw string).
+      sha256: "{{ final_stat.stat.checksum_sha256 | default(None) }}"
+      size_bytes: "{{ final_stat.stat.size | default(None) }}"
+
+- name: Show retrieve result
+  ansible.builtin.debug:
+    var: tpc_retrieve_result

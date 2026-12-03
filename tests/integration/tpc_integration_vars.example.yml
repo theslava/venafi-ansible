@@ -1,0 +1,45 @@
+---
+# Example vars file for tests/integration/tpc_integration.yml
+#
+#   cp tpc_integration_vars.example.yml tpc_integration_vars.yml
+#   vim tpc_integration_vars.yml
+#   ansible-playbook tests/integration/tpc_integration.yml -e @tpc_integration_vars.yml
+#
+# Strongly recommended: vault the password instead of leaving it in plain text:
+#   ansible-vault encrypt tpc_integration_vars.yml
+#
+# --- REQUIRED --------------------------------------------------------------
+tpc_host: "staging-tpc.example.com"
+tpc_port: 443
+tpc_client_id: "your-tpc-api-client-id"
+tpc_username: "your-api-user"
+tpc_password: "your-password"
+# The TPC policy DN that governs this certificate. Get it from the TPC UI
+# (Policies > [your policy] > DN) — the exact string matters.
+tpc_policy_dn: "CN=MyPolicy,O=MyOrg,C=US"
+
+# --- TLS (adjust for your staging environment) ----------------------------
+# Set to false to skip cert validation (quick local test), or keep true and
+# point tpc_ca_cert at the TPC's CA bundle:
+tpc_validate_certs: true
+tpc_ca_cert: ""            # e.g. /etc/ssl/certs/tpc-ca.pem
+
+# --- OPTIONAL --------------------------------------------------------------
+# Scope must include certificate:manage for enroll + retrieve.
+tpc_scope: "certificate:manage certificate:read"
+tpc_timeout: 30
+
+# Leave empty to auto-derive the test DN from the generated CSR (RFC2253).
+# Set it explicitly if your TPC requires a specific ObjectDN syntax:
+tpc_cert_dn: ""
+
+# Polling (staging approvals can be slow; raise timeout if needed):
+tpc_enroll_poll_interval: 5
+tpc_enroll_poll_timeout: 300
+tpc_retrieve_poll_interval: 5
+tpc_retrieve_poll_timeout: 120
+
+# Where local test artifacts (key/csr/cert) are written on the controller:
+tpc_test_dir: /tmp/tpc_integration
+# CN of the test certificate created on the TPC (not auto-deleted):
+tpc_test_cn: ansible-integration-test

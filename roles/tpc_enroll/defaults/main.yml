@@ -1,0 +1,25 @@
+---
+# Required vars (shown as empty strings below) must be overridden in play vars
+# or via Ansible Vault: tpc_host, tpc_client_id, tpc_username, tpc_password,
+# tpc_csr_file, tpc_policy_dn. tpc_scope must include certificate:manage
+# for enrollment to succeed.
+tpc_host: ""
+tpc_port: 443
+tpc_client_id: ""
+tpc_username: ""
+tpc_password: ""
+tpc_scope: certificate:manage
+tpc_validate_certs: true
+tpc_ca_cert: ""
+tpc_timeout: 30
+tpc_token_cache_path: /tmp/venafi_tpc_token.json
+tpc_csr_file: ""
+tpc_policy_dn: ""
+tpc_ca_dn: ""
+tpc_cert_dn: ""
+tpc_work_to_do_timeout: 0
+tpc_enroll_poll_interval: 5
+tpc_enroll_poll_timeout: 300
+# Force a fresh OAuth call even if a token was already obtained earlier in
+# this play by the shared tpc_auth dependency (see roles/tpc_auth).
+tpc_force_reauth: false

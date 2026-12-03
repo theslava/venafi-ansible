@@ -1,0 +1,15 @@
+---
+# Shared TPC connection variables (also mirrored in the tpc_enroll and
+# tpc_retrieve defaults for standalone documentation of each role).
+tpc_host: ""
+tpc_port: 443
+tpc_client_id: ""
+tpc_username: ""
+tpc_password: ""
+tpc_scope: certificate:manage
+tpc_validate_certs: true
+tpc_ca_cert: ""
+tpc_timeout: 30
+# Set true to force a fresh OAuth call even if a token is already cached in
+# the play facts (e.g. token expired mid-play, or scope/credentials changed).
+tpc_force_reauth: false

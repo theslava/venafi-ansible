@@ -1,0 +1,19 @@
+---
+galaxy_info:
+  role_name: tpc_auth
+  namespace: venafi
+  author: venafi-tpc-ansible
+  description: Obtain (or reuse within a play) a Venafi TPC OAuth token; shared dependency of tpc_enroll and tpc_retrieve
+  company: Community
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: EL
+      versions:
+        - "8"
+        - "9"
+  galaxy_tags:
+    - venafi
+    - tpc
+    - authentication
+dependencies: []

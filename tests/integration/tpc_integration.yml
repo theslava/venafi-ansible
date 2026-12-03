@@ -1,0 +1,233 @@
+---
+# ===========================================================================
+# venafi.tpc — integration test against a REAL (staging) TPC 25 server
+# ===========================================================================
+# This playbook exercises the full live API path:
+#   OAuth -> DnToGuid pre-check -> Request -> poll -> Retrieve (text path)
+# plus idempotency re-runs and a negative (not-found) retrieve.
+#
+# WHY: the pure-ansible roles were validated for syntax only; run this
+# against staging to confirm field names/behavior against your TPC version.
+#
+# USAGE:
+#   export ANSIBLE_COLLECTIONS_PATH=/path/to/parent/of/venafi   # so venafi.tpc.* resolves
+#   ansible-playbook venafi.tpc/tests/integration/tpc_integration.yml \
+#     -e @tpc_integration_vars.yml          # see tpc_integration_vars.example.yml
+#
+# REQUIRED vars (via -e or a vars file):
+#   tpc_host, tpc_client_id, tpc_username, tpc_password, tpc_policy_dn
+#
+# OPTIONAL overrides (sensible defaults in vars.yml):
+#   tpc_port, tpc_scope, tpc_validate_certs, tpc_ca_cert, tpc_timeout,
+#   tpc_cert_dn       (if set, used as-is; must match TPC's ObjectDN format
+#                      exactly — the auto-derived DN is RFC2253, which TPC
+#                      normally accepts)
+#   tpc_test_dir, tpc_test_cn
+#   tpc_enroll_poll_interval, tpc_enroll_poll_timeout,
+#   tpc_retrieve_poll_interval, tpc_retrieve_poll_timeout
+#
+# NOTES / SIDE EFFECTS:
+#   * Creates a test certificate on the TPC. It is NOT deleted afterwards —
+#     remove the test CN (see tpc_test_cn) manually (TPC UI or Delete API)
+#     when done.
+#   * Controller-local artifacts (key/CSR/cert) land in tpc_test_dir.
+#   * This play does HTTP calls even under --check (uri is not check-mode
+#     aware). Run it for real, against staging only.
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Play 1 — pre-flight + local test assets (no TPC calls)
+# ---------------------------------------------------------------------------
+- name: Pre-flight checks and test certificate asset generation
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tasks:
+    - name: Assert required TPC connection vars are provided
+      ansible.builtin.assert:
+        that:
+          - tpc_host | default('') | length > 0
+          - tpc_client_id | default('') | length > 0
+          - tpc_username | default('') | length > 0
+          - tpc_password | default('') | length > 0
+          - tpc_policy_dn | default('') | length > 0
+        fail_msg: >-
+          Missing required vars. Provide tpc_host, tpc_client_id, tpc_username,
+          tpc_password and tpc_policy_dn via -e / a vars file
+          (see tpc_integration_vars.example.yml).
+
+    - name: Ensure openssl is available on the controller
+      ansible.builtin.command: openssl version
+      changed_when: false
+      register: openssl_version
+
+    - name: Create local test artifact directory
+      ansible.builtin.file:
+        path: "{{ tpc_test_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Check whether a test CSR already exists
+      ansible.builtin.stat:
+        path: "{{ tpc_test_csr }}"
+      register: csr_stat
+      changed_when: false
+
+    - name: Generate a fresh RSA key and CSR
+      ansible.builtin.shell: >-
+        openssl req -new -newkey rsa:2048 -nodes
+        -keyout {{ tpc_test_key }} -out {{ tpc_test_csr }}
+        -subj "/CN={{ tpc_test_cn }},O=Ansible Integration Test,C=US"
+      when: not csr_stat.stat.exists
+      changed_when: true
+
+    - name: Derive the test certificate DN (RFC2253)
+      ansible.builtin.shell: >-
+        openssl req -in {{ tpc_test_csr }} -noout -subject -nameopt RFC2253
+      register: dn_raw
+      changed_when: false
+
+    - name: Show pre-flight summary
+      ansible.builtin.debug:
+        msg:
+          - "TPC endpoint:      https://{{ tpc_host }}:{{ tpc_port }}"
+          - "Policy DN:         {{ tpc_policy_dn }}"
+          - "Test DN (will be): {{ dn_raw.stdout }}"
+          - "openssl:           {{ openssl_version.stdout }}"
+          - "NOTE: a test certificate will be created on the TPC and is NOT auto-deleted."
+
+# ---------------------------------------------------------------------------
+# Play 2 — enroll the test certificate (first run: expect a real enrollment,
+#          OR existing=true if a previous test run left the cert behind)
+# ---------------------------------------------------------------------------
+- name: Enroll test certificate
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  vars:
+    tpc_csr_file: "{{ tpc_test_csr }}"
+    tpc_cert_dn: "{{ tpc_test_dn }}"
+  roles:
+    - venafi.tpc.tpc_enroll
+  tasks:
+    - name: Confirm enrollment role produced a result
+      ansible.builtin.assert:
+        that:
+          - tpc_enroll_result is defined
+          - (tpc_enroll_result.guid | default('') | length) > 0 or (tpc_enroll_result.existing | bool)
+        fail_msg: "enroll role did not return a usable result: {{ tpc_enroll_result | default('undefined') }}"
+
+# ---------------------------------------------------------------------------
+# Play 3 — retrieve the certificate (text/Base64 path) and validate the file
+# ---------------------------------------------------------------------------
+- name: Retrieve test certificate (Base64)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  vars:
+    tpc_cert_dn: "{{ tpc_test_dn }}"
+    tpc_cert_format: Base64
+    tpc_cert_dest: "{{ tpc_test_cert }}"
+    tpc_cert_mode: "0600"
+  roles:
+    - venafi.tpc.tpc_retrieve
+  tasks:
+    - name: Confirm retrieved file exists and is non-empty
+      ansible.builtin.stat:
+        path: "{{ tpc_test_cert }}"
+      register: cert_stat
+      changed_when: false
+
+    - name: Assert retrieved certificate file is valid PEM
+      ansible.builtin.assert:
+        that:
+          - cert_stat.stat.exists
+          - cert_stat.stat.size | int > 0
+          - "'BEGIN CERTIFICATE' in (lookup('file', tpc_test_cert) | default(''))"
+        fail_msg: "retrieved certificate file missing, empty, or not PEM"
+
+# ---------------------------------------------------------------------------
+# Play 4 — idempotency: re-enroll the SAME DN (pre-check must detect it)
+# ---------------------------------------------------------------------------
+- name: Re-enroll test certificate (idempotency check)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  vars:
+    tpc_csr_file: "{{ tpc_test_csr }}"
+    tpc_cert_dn: "{{ tpc_test_dn }}"
+  roles:
+    - venafi.tpc.tpc_enroll
+  tasks:
+    - name: Assert the DnToGuid pre-check detected the existing certificate
+      ansible.builtin.assert:
+        that:
+          - (tpc_enroll_result.existing | bool)
+        fail_msg: >-
+          Pre-check did NOT detect the existing certificate on the second run.
+          If your TPC uses a different ObjectDN syntax, set tpc_cert_dn
+          explicitly to TPC's exact DN format (see the TPC certificate
+          listing) and re-run. Result was: {{ tpc_enroll_result }}
+
+# ---------------------------------------------------------------------------
+# Play 5 — idempotency: re-retrieve to the SAME dest (must report
+#          changed=false)
+# ---------------------------------------------------------------------------
+- name: Re-retrieve test certificate (idempotency check)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  vars:
+    tpc_cert_dn: "{{ tpc_test_dn }}"
+    tpc_cert_format: Base64
+    tpc_cert_dest: "{{ tpc_test_cert }}"
+    tpc_cert_mode: "0600"
+  roles:
+    - venafi.tpc.tpc_retrieve
+  tasks:
+    - name: Assert unchanged retrieve reports changed=false
+      ansible.builtin.assert:
+        that:
+          - not (tpc_retrieve_result.changed | bool)
+        fail_msg: >-
+          Second retrieve reported changed=true even though the destination
+          file already matched. Result was: {{ tpc_retrieve_result }}
+
+# ---------------------------------------------------------------------------
+# Play 6 — negative test: retrieving a non-existent certificate must fail
+# ---------------------------------------------------------------------------
+- name: Negative test — retrieve a non-existent certificate
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tasks:
+    - name: Attempt to retrieve a certificate that does not exist (must fail)
+      block:
+        - name: Run retrieve role against a bogus DN
+          ansible.builtin.import_role:
+            name: venafi.tpc.tpc_retrieve
+          vars:
+            tpc_cert_dn: "{{ tpc_test_negative_dn }}"
+            tpc_cert_format: Base64
+            tpc_cert_dest: "{{ tpc_test_dir }}/negative.pem"
+            tpc_cert_mode: "0600"
+      rescue:
+        - name: Assert the expected not-found failure was raised
+          ansible.builtin.assert:
+            that:
+              - (rescued.error | default('')) is search('not found|does not exist|400', ignorecase=true)
+            fail_msg: >-
+              Expected a not-found failure for the bogus DN, but got:
+              {{ rescued.error | default('unknown error') }}

@@ -1,0 +1,30 @@
+{
+ "collection_info": {
+  "namespace": "venafi",
+  "name": "tpc",
+  "version": "0.1.0",
+  "authors": [
+   "Venafi TPC Ansible Collection Contributors"
+  ],
+  "readme": "README.md",
+  "tags": [],
+  "description": "Ansible collection for managing certificates in Venafi Trust Protection Center (TPC 25.x)",
+  "license": [
+   "MIT"
+  ],
+  "license_file": null,
+  "dependencies": {},
+  "repository": "https://github.com/venafi/tpc-ansible",
+  "documentation": null,
+  "homepage": null,
+  "issues": null
+ },
+ "file_manifest_file": {
+  "name": "FILES.json",
+  "ftype": "file",
+  "chksum_type": "sha256",
+  "chksum_sha256": "be458e5136a491ed0a3d05b2c537d0cf8ccb264e5e60d578fdcd2b99cbd8e786",
+  "format": 1
+ },
+ "format": 1
+}

@@ -1,0 +1,19 @@
+---
+# Shared harness vars for the integration test plays.
+# Loaded by every play via `vars_files`. Override any of these with -e
+# (e.g. -e tpc_cert_dn="CN=foo,O=bar,C=US") to force a specific DN.
+tpc_test_dir: /tmp/tpc_integration
+tpc_test_cn: ansible-integration-test
+tpc_test_csr: "{{ tpc_test_dir }}/test.csr"
+tpc_test_key: "{{ tpc_test_dir }}/test.key"
+tpc_test_cert: "{{ tpc_test_dir }}/cert.pem"
+# Use a user-supplied tpc_cert_dn verbatim; otherwise derive the DN from the
+# generated CSR (RFC2253, CN first) — resolved lazily per play, after the
+# CSR exists.
+tpc_test_dn: >-
+  {{ (tpc_cert_dn | default('') | length > 0)
+     | ternary(tpc_cert_dn,
+               lookup('pipe',
+                      'openssl req -in ' ~ tpc_test_csr
+                      ~ ' -noout -subject -nameopt RFC2253')) }}
+tpc_test_negative_dn: "CN=definitely-not-a-real-cert-{{ tpc_test_cn }}"
